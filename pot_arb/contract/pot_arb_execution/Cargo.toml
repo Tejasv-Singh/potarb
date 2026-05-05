@@ -1,0 +1,28 @@
+[package]
+name = "pot_arb_execution"
+version = "1.0.0"
+authors   = ["PotArb <potarb@portaldot.dev>"]
+edition   = "2021"
+
+[dependencies]
+ink = { version = "5.0", default-features = false }
+scale       = { package = "parity-scale-codec", version = "3",  default-features = false, features = ["derive"] }
+scale-info  = { version = "2.6", default-features = false, features = ["derive"] }
+primitive-types = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+ink_e2e = { version = "5.0" }
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = [
+    "ink/std",
+    "scale/std",
+    "scale-info/std",
+    "primitive-types/std",
+]
+ink-as-dependency = []
+e2e-tests = []
