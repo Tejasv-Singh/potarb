@@ -93,5 +93,150 @@ mod pot_arb_execution {
         Overflow,
     }
 
+    // -----------------------------------------------------------------------
+    // Implementation
+    // -----------------------------------------------------------------------
+
+    impl PotArbExecution {
+
+        // -------------------------------------------------------------------
+        // Constructor
+        // -------------------------------------------------------------------
+
+        /// Initialise the pool with `initial_a` units of TokenA and
+        /// `initial_b` units of TokenB.  The deployer is set as the
+        /// authorised engine – call `set_engine` afterwards if needed.
+        #[ink(constructor)]
+        pub fn new(initial_a: u128, initial_b: u128) -> Self {
+            Self {
+                reserve_a: initial_a,
+                reserve_b: initial_b,
+                authorized_engine: Self::env().caller(),
+                trade_count: 0,
+                total_profit: 0,
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Core arbitrage executor
+        // -------------------------------------------------------------------
+
+        /// Called exclusively by the off-chain Kalman-filter engine when the
+        /// Z-score threshold is breached.
+        ///
+        /// # Arguments
+        /// * `direction`       – which synthetic token to buy
+        /// * `amount_in`       – gross input amount (18-decimal fixed-point u128)
+        /// * `expected_profit` – minimum acceptable profit; reverts if unmet
+        ///
+        /// # Mechanics
+        /// Uses a constant-product AMM formula with a 30 bps swap fee:
+        ///
+        ///   amount_in_with_fee = amount_in * 997
+        ///   amount_out = (amount_in_with_fee * reserve_out)
+        ///                / (reserve_in * 1000 + amount_in_with_fee)
+        ///
+        /// The swap fee approximates realistic DEX costs and lets the engine
+        /// validate that the arb spread exceeds fees before submitting.
+        #[ink(message)]
+        pub fn execute_arb(
+            &mut self,
+            direction: SwapDirection,
+            amount_in: u128,
+            expected_profit: u128,
+        ) -> Result<u128, ArbError> {
+            // ----- access control ------------------------------------------
+            let caller = self.env().caller();
+            if caller != self.authorized_engine {
+                return Err(ArbError::Unauthorised);
+            }
+
+            // ----- sanity checks -------------------------------------------
+            if amount_in == 0 {
+                return Err(ArbError::ZeroAmount);
+            }
+
+            // ----- route direction -----------------------------------------
+            let (reserve_in, reserve_out) = match direction {
+                SwapDirection::BuyA => (self.reserve_b, self.reserve_a),
+                SwapDirection::BuyB => (self.reserve_a, self.reserve_b),
+            };
+
+            if reserve_in == 0 || reserve_out == 0 {
+                return Err(ArbError::InsufficientLiquidity);
+            }
+
+            // ----- constant-product AMM with 30 bps fee --------------------
+            let amount_in_256 = U256::from(amount_in);
+            let reserve_in_256 = U256::from(reserve_in);
+            let reserve_out_256 = U256::from(reserve_out);
+
+            let amount_in_with_fee = amount_in_256
+                .checked_mul(U256::from(997))
+                .ok_or(ArbError::Overflow)?;
+
+            let numerator = amount_in_with_fee
+                .checked_mul(reserve_out_256)
+                .ok_or(ArbError::Overflow)?;
+
+            let denominator = reserve_in_256
+                .checked_mul(U256::from(1000))
+                .ok_or(ArbError::Overflow)?
+                .checked_add(amount_in_with_fee)
+                .ok_or(ArbError::Overflow)?;
+
+            let amount_out_256 = numerator.checked_div(denominator).ok_or(ArbError::Overflow)?;
+            let amount_out: u128 = amount_out_256.try_into().map_err(|_| ArbError::Overflow)?;
+
+            // ----- liquidity check -----------------------------------------
+            if amount_out == 0 || amount_out > reserve_out {
+                return Err(ArbError::InsufficientLiquidity);
+            }
+
+            // ----- profit guard --------------------------------------------
+            // Profit is defined as: amount_out - amount_in (net gain in units)
+            // For a real stat-arb, the engine computes break-even including
+            // gas; we just enforce the declared floor here.
+            let spread_captured = amount_out.saturating_sub(amount_in);
+            if spread_captured < expected_profit {
+                return Err(ArbError::ProfitBelowThreshold);
+            }
+
+            // ----- update reserves -----------------------------------------
+            match direction {
+                SwapDirection::BuyA => {
+                    self.reserve_b = self.reserve_b
+                        .checked_add(amount_in)
+                        .ok_or(ArbError::Overflow)?;
+                    self.reserve_a = self.reserve_a
+                        .checked_sub(amount_out)
+                        .ok_or(ArbError::Overflow)?;
+                }
+                SwapDirection::BuyB => {
+                    self.reserve_a = self.reserve_a
+                        .checked_add(amount_in)
+                        .ok_or(ArbError::Overflow)?;
+                    self.reserve_b = self.reserve_b
+                        .checked_sub(amount_out)
+                        .ok_or(ArbError::Overflow)?;
+                }
+            }
+
+            self.trade_count = self.trade_count.saturating_add(1);
+            self.total_profit = self.total_profit.saturating_add(spread_captured);
+
+            // ----- emit event ----------------------------------------------
+            self.env().emit_event(TradeExecuted {
+                trade_id: self.trade_count,
+                direction,
+                amount_in,
+                amount_out,
+                spread_captured,
+                expected_profit,
+                execution_timestamp: self.env().block_timestamp(),
+            });
+
+            Ok(amount_out)
+        }
 
 }
