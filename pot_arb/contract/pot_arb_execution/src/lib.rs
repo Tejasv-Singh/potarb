@@ -298,4 +298,155 @@ mod pot_arb_execution {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Unit Tests
+    // -----------------------------------------------------------------------
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const UNIT: u128 = 1_000_000_000_000_000_000u128; // 1e18
+
+        fn default_contract() -> PotArbExecution {
+            // Pool: 1 000 TokenA  and  1 000 TokenB (balanced at 1:1)
+            PotArbExecution::new(1000 * UNIT, 1000 * UNIT)
+        }
+
+        // -- constructor ----------------------------------------------------
+
+        #[ink::test]
+        fn constructor_sets_reserves() {
+            let c = default_contract();
+            let (ra, rb) = c.get_reserves();
+            assert_eq!(ra, 1000 * UNIT);
+            assert_eq!(rb, 1000 * UNIT);
+        }
+
+        #[ink::test]
+        fn constructor_sets_authorized_engine_to_caller() {
+            let c = default_contract();
+            // In the test environment the default caller is Alice
+            assert_eq!(c.get_authorized_engine(), ink::env::test::default_accounts::<ink::env::DefaultEnvironment>().alice);
+        }
+
+        // -- access control -------------------------------------------------
+
+        #[ink::test]
+        fn execute_arb_rejects_unauthorised_caller() {
+            let mut c = default_contract();
+            // Switch caller to Bob
+            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+            ink::env::test::set_caller::<ink::env::DefaultEnvironment>(accounts.bob);
+
+            let result = c.execute_arb(SwapDirection::BuyA, UNIT, 0);
+            assert_eq!(result, Err(ArbError::Unauthorised));
+        }
+
+        // -- zero amount guard ----------------------------------------------
+
+        #[ink::test]
+        fn execute_arb_rejects_zero_amount() {
+            let mut c = default_contract();
+            let result = c.execute_arb(SwapDirection::BuyA, 0, 0);
+            assert_eq!(result, Err(ArbError::ZeroAmount));
+        }
+
+        // -- happy-path BuyA swap ------------------------------------------
+
+        #[ink::test]
+        fn execute_arb_buy_a_succeeds_and_emits_event() {
+            let mut c = default_contract();
+            let amount_in = 10 * UNIT; // sell 10 TokenB, buy TokenA
+            // expected_profit = 0 so threshold always passes for a valid swap
+            let result = c.execute_arb(SwapDirection::BuyA, amount_in, 0);
+            assert!(result.is_ok());
+            let amount_out = result.unwrap();
+
+            // AMM: with 30 bps fee, amount_out < amount_in for balanced pool
+            // amount_in_fee = 10e18 * 997 = 9970e18
+            // num = 9970e18 * 1000e18 = 9.97e42
+            // den = 1000e18 * 1000 + 9970e18 = 1_009_970e18
+            // amount_out ~ 9.87e18  (slightly less than 10 due to fee + AMM slippage)
+            assert!(amount_out > 0);
+            assert!(amount_out < amount_in, "fee must reduce output");
+
+            // reserves updated: reserve_b increases, reserve_a decreases
+            let (ra, rb) = c.get_reserves();
+            assert_eq!(rb, 1000 * UNIT + amount_in);
+            assert_eq!(ra, 1000 * UNIT - amount_out);
+        }
+
+        // -- happy-path BuyB swap ------------------------------------------
+
+        #[ink::test]
+        fn execute_arb_buy_b_succeeds() {
+            let mut c = default_contract();
+            let amount_in = 5 * UNIT;
+            let result = c.execute_arb(SwapDirection::BuyB, amount_in, 0);
+            assert!(result.is_ok());
+            let amount_out = result.unwrap();
+            assert!(amount_out > 0 && amount_out < amount_in);
+
+            let (ra, rb) = c.get_reserves();
+            assert_eq!(ra, 1000 * UNIT + amount_in);
+            assert_eq!(rb, 1000 * UNIT - amount_out);
+        }
+
+        // -- profit threshold guard ----------------------------------------
+
+        #[ink::test]
+        fn execute_arb_reverts_when_profit_below_threshold() {
+            let mut c = default_contract();
+            let amount_in = 10 * UNIT;
+            // Set expected_profit absurdly high – swap can never achieve it
+            let result = c.execute_arb(SwapDirection::BuyA, amount_in, 9999 * UNIT);
+            assert_eq!(result, Err(ArbError::ProfitBelowThreshold));
+        }
+
+        // -- trade counter accumulates ------------------------------------
+
+        #[ink::test]
+        fn trade_count_increments_per_successful_swap() {
+            let mut c = default_contract();
+            assert_eq!(c.get_trade_count(), 0);
+            c.execute_arb(SwapDirection::BuyA, UNIT, 0).unwrap();
+            assert_eq!(c.get_trade_count(), 1);
+            c.execute_arb(SwapDirection::BuyB, UNIT, 0).unwrap();
+            assert_eq!(c.get_trade_count(), 2);
+        }
+
+        // -- spot price -------------------------------------------------------
+
+        #[ink::test]
+        fn spot_price_is_one_for_balanced_pool() {
+            let c = default_contract();
+            // For a 1:1 pool, price should equal 1e18
+            let price = c.spot_price_a_in_b();
+            assert_eq!(price, UNIT);
+        }
+
+        // -- set_engine -------------------------------------------------------
+
+        #[ink::test]
+        fn set_engine_transfers_authority() {
+            let mut c = default_contract();
+            let accounts = ink::env::test::default_accounts::<ink::env::DefaultEnvironment>();
+            c.set_engine(accounts.bob).unwrap();
+            assert_eq!(c.get_authorized_engine(), accounts.bob);
+
+            // Alice is no longer authorised
+            let result = c.execute_arb(SwapDirection::BuyA, UNIT, 0);
+            assert_eq!(result, Err(ArbError::Unauthorised));
+        }
+
+        // -- empty pool guard -----------------------------------------------
+
+        #[ink::test]
+        fn execute_arb_reverts_on_empty_reserve() {
+            let mut c = PotArbExecution::new(0, 0);
+            let result = c.execute_arb(SwapDirection::BuyA, UNIT, 0);
+            assert_eq!(result, Err(ArbError::InsufficientLiquidity));
+        }
+    }
 }
