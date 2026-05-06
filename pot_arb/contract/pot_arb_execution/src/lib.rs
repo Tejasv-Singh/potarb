@@ -239,4 +239,63 @@ mod pot_arb_execution {
             Ok(amount_out)
         }
 
+        // -------------------------------------------------------------------
+        // Admin
+        // -------------------------------------------------------------------
+
+        /// Transfer engine authority to a new account.  Only the current
+        /// authorised engine may call this.
+        #[ink(message)]
+        pub fn set_engine(&mut self, new_engine: AccountId) -> Result<(), ArbError> {
+            if self.env().caller() != self.authorized_engine {
+                return Err(ArbError::Unauthorised);
+            }
+            self.authorized_engine = new_engine;
+            Ok(())
+        }
+
+        // -------------------------------------------------------------------
+        // Read-only queries (getters)
+        // -------------------------------------------------------------------
+
+        /// Current pool reserves as (reserve_a, reserve_b)
+        #[ink(message)]
+        pub fn get_reserves(&self) -> (u128, u128) {
+            (self.reserve_a, self.reserve_b)
+        }
+
+        /// Spot price: how many units of TokenB per unit of TokenA
+        /// Returned as a scaled u128 (multiply by 1e18 for float equivalent)
+        #[ink(message)]
+        pub fn spot_price_a_in_b(&self) -> u128 {
+            if self.reserve_a == 0 {
+                return 0;
+            }
+            // price = reserve_b / reserve_a * 1e18
+            let res = U256::from(self.reserve_b)
+                .saturating_mul(U256::from(1_000_000_000_000_000_000u128))
+                .checked_div(U256::from(self.reserve_a))
+                .unwrap_or(U256::zero());
+            res.try_into().unwrap_or(0)
+        }
+
+        /// Total number of trades executed
+        #[ink(message)]
+        pub fn get_trade_count(&self) -> u64 {
+            self.trade_count
+        }
+
+        /// Total accumulated profit captured (in output-token units)
+        #[ink(message)]
+        pub fn get_total_profit(&self) -> u128 {
+            self.total_profit
+        }
+
+        /// Authorised engine account
+        #[ink(message)]
+        pub fn get_authorized_engine(&self) -> AccountId {
+            self.authorized_engine
+        }
+    }
+
 }
