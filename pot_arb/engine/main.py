@@ -217,3 +217,40 @@ class KalmanFilter:
 
         spread = price_a - (self.theta[0] + self.theta[1] * price_b)
         return self.theta[0], self.theta[1], spread
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 3.  Spread Statistics  (rolling Z-score)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SpreadTracker:
+    """Maintains a rolling window of spread values and computes live Z-score."""
+
+    def __init__(self, lookback: int = 60) -> None:
+        self.lookback  = lookback
+        self._window: Deque[float] = deque(maxlen=lookback)
+
+    def push(self, spread: float) -> None:
+        self._window.append(spread)
+
+    def zscore(self) -> Optional[float]:
+        if len(self._window) < max(10, self.lookback // 6):
+            return None
+        arr = np.array(self._window)
+        mu  = arr.mean()
+        std = arr.std(ddof=1)
+        if std < 1e-12:
+            return 0.0
+        return (self._window[-1] - mu) / std
+
+    @property
+    def mean(self) -> float:
+        if not self._window:
+            return 0.0
+        return float(np.mean(self._window))
+
+    @property
+    def std(self) -> float:
+        if len(self._window) < 2:
+            return 0.0
+        return float(np.std(self._window, ddof=1))
