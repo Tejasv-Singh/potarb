@@ -140,3 +140,80 @@ class TickDataGenerator:
 
         self._tick += 1
         return self.price_a, self.price_b
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 2.  Kalman Filter  (from scratch – numpy only)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class KalmanFilter:
+    """
+    One-dimensional Kalman filter that tracks the dynamic hedge ratio (beta)
+    between two correlated assets.
+
+    State vector:   x = [alpha, beta]^T   (intercept and slope of the spread)
+    Observation:    z = price_A  =  alpha + beta * price_B + epsilon
+
+    Transition:     x_k = x_{k-1} + process_noise
+    Observation:    z_k = H_k * x_k + measurement_noise
+
+    This follows the Kalman-filter pairs-trading formulation from
+    Pole, West & Harrison (1994) and popularised by Avellaneda & Lee (2010).
+    """
+
+    def __init__(
+        self,
+        delta: float = 1e-4,    # process-noise scaling – lower = slower adaptation
+        vt: float   = 1e-3,     # measurement noise variance
+    ) -> None:
+        self.delta = delta
+        self.vt    = vt          # R  (measurement noise)
+        self.Wt    = delta / (1 - delta) * np.eye(2)   # Q  (process noise)
+
+        # State mean and covariance (uninformative prior)
+        self.theta = np.zeros(2)        # [alpha, beta]
+        self.P     = np.zeros((2, 2))   # state covariance
+
+        self._initialised = False
+
+    def update(self, price_a: float, price_b: float) -> Tuple[float, float, float]:
+        """
+        Consume one tick and return (alpha, beta, spread).
+
+        spread = price_A - (alpha + beta * price_B)
+        """
+        # Observation matrix:  H = [1, price_B]
+        H = np.array([[1.0, price_b]])
+
+        if not self._initialised:
+            # Seed the filter with a naive OLS-like prior on the first tick
+            self.theta = np.array([0.0, price_a / price_b])
+            self.P     = np.eye(2) * 1.0
+            self._initialised = True
+            spread = 0.0
+            return self.theta[0], self.theta[1], spread
+
+        # ── Predict ─────────────────────────────────────────────────────────
+        # State transition is identity (random-walk model)
+        P_pred = self.P + self.Wt            # P_{k|k-1}
+
+        # ── Update ──────────────────────────────────────────────────────────
+        # Innovation (prediction error)
+        y_hat   = H @ self.theta             # predicted observation
+        innov   = price_a - y_hat[0]        # scalar residual
+
+        # Innovation covariance:  S = H P H^T + R
+        S = (H @ P_pred @ H.T)[0, 0] + self.vt
+
+        # Kalman gain:  K = P H^T S^{-1}
+        K = (P_pred @ H.T) / S              # shape (2, 1)
+
+        # State update
+        self.theta = self.theta + K.flatten() * innov
+
+        # Covariance update  (Joseph form for numerical stability)
+        I_KH    = np.eye(2) - K @ H
+        self.P  = I_KH @ P_pred
+
+        spread = price_a - (self.theta[0] + self.theta[1] * price_b)
+        return self.theta[0], self.theta[1], spread
