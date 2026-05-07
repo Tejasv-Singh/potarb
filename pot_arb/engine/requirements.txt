@@ -1,0 +1,17 @@
+# PotArb  –  Off-Chain Quant Engine
+# Python >= 3.10 required
+# Install: pip install -r requirements.txt
+
+# ── Core numerics ──────────────────────────────────────────────────────────
+numpy>=1.26,<3.0
+
+# ── Substrate / Polkadot RPC ───────────────────────────────────────────────
+# Provides SubstrateInterface, Keypair, ContractInstance
+substrate-interface>=1.7.9,<2.0
+
+# ── Optional: faster SCALE codec (native extension) ────────────────────────
+# Uncomment if your platform has a Rust toolchain available
+# scalecodec[faster]>=1.2
+
+# ── Dev / test ─────────────────────────────────────────────────────────────
+pytest>=8.0
