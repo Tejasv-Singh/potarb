@@ -528,3 +528,91 @@ def main() -> None:
         dry_run=dry_run,
     )
     if not dry_run:
+        print(f"  Connecting to Portaldot node at {args.rpc} ...", end=" ", flush=True)
+        ok = rpc.connect()
+        print(f"{C.GREEN}OK{C.RESET}" if ok else f"{C.YELLOW}FALLBACK to dry-run{C.RESET}")
+    print()
+
+    # ------ subsystem init -------------------------------------------------
+    generator = TickDataGenerator()
+    kf        = KalmanFilter()
+    tracker   = SpreadTracker(lookback=args.lookback)
+    trade_count = 0
+
+    # ------ graceful shutdown ----------------------------------------------
+    running = threading.Event()
+    running.set()
+
+    def _sighandler(sig, frame):
+        running.clear()
+
+    signal.signal(signal.SIGINT,  _sighandler)
+    signal.signal(signal.SIGTERM, _sighandler)
+
+    # ------ main loop -------------------------------------------------------
+    tick = 0
+    print(f"{C.DIM}Starting live feed...  (Ctrl-C to stop){C.RESET}\n")
+
+    while running.is_set():
+        tick_start = time.monotonic()
+
+        # 1. New prices
+        price_a, price_b = generator.next_tick()
+
+        # 2. Kalman update
+        alpha, beta, spread = kf.update(price_a, price_b)
+
+        # 3. Update rolling spread stats
+        tracker.push(spread)
+        zscore = tracker.zscore()
+
+        # 4. Render live terminal output
+        _render_tick(
+            tick=tick,
+            price_a=price_a,
+            price_b=price_b,
+            alpha=alpha,
+            beta=beta,
+            spread=spread,
+            spread_mean=tracker.mean,
+            spread_std=tracker.std,
+            zscore=zscore,
+            trade_count=trade_count,
+        )
+
+        # 5. Check threshold
+        if zscore is not None and abs(zscore) >= args.threshold:
+            direction = "BuyA" if zscore > 0 else "BuyB"
+
+            # Scale amount_in to 18-decimal fixed-point (mock: 0.1 units)
+            amount_in_u128      = int(0.1 * 10**18)
+            expected_profit_u128 = MIN_EXPECTED_PROFIT
+
+            # Submit RPC call
+            tx_hash = rpc.submit_execute_arb(
+                direction=direction,
+                amount_in=amount_in_u128,
+                expected_profit=expected_profit_u128,
+            )
+            trade_count += 1
+            _render_alert(
+                zscore=zscore,
+                direction=direction,
+                price_a=price_a,
+                price_b=price_b,
+                spread=spread,
+                tx_hash=tx_hash,
+            )
+
+        tick += 1
+
+        # 6. Sleep to maintain tick cadence
+        elapsed = time.monotonic() - tick_start
+        sleep_s = max(0.0, TICK_INTERVAL_S - elapsed)
+        time.sleep(sleep_s)
+
+    print(f"\n{C.BOLD}{C.CYAN}[PotArb] Engine stopped.  Total trades executed: {trade_count}{C.RESET}\n")
+
+
+if __name__ == "__main__":
+    main()
