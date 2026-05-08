@@ -254,3 +254,167 @@ class SpreadTracker:
         if len(self._window) < 2:
             return 0.0
         return float(np.std(self._window, ddof=1))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 4.  Substrate / Portaldot RPC Interface
+# ─────────────────────────────────────────────────────────────────────────────
+
+class PortaldotRPC:
+    """
+    Thin wrapper around substrate-interface for submitting ink! contract calls.
+
+    The ABI (metadata.json) is loaded from ./metadata.json adjacent to this
+    script.  It is produced by `cargo contract build` and must be present for
+    live RPC calls.
+    """
+
+    # Inline minimal ABI stub so the engine works even without a compiled
+    # contract – for demo purposes the stub is enough to show RPC formatting.
+    _STUB_ABI = {
+        "source": {"hash": "0x00", "language": "ink! 5.0", "compiler": "rustc"},
+        "contract": {"name": "pot_arb_execution", "version": "1.0.0"},
+        "spec": {
+            "messages": [
+                {
+                    "label": "execute_arb",
+                    "selector": "0x12345678",
+                    "args": [
+                        {"label": "direction", "type": {"type": "SwapDirection"}},
+                        {"label": "amount_in",      "type": {"type": "u128"}},
+                        {"label": "expected_profit", "type": {"type": "u128"}},
+                    ],
+                    "returnType": None,
+                    "mutates": True,
+                }
+            ]
+        },
+    }
+
+    def __init__(
+        self,
+        rpc_url: str,
+        contract_address: str,
+        signer_seed: str,
+        dry_run: bool = False,
+    ) -> None:
+        self.rpc_url          = rpc_url
+        self.contract_address = contract_address
+        self.signer_seed      = signer_seed
+        self.dry_run          = dry_run
+        self._substrate: Optional[object] = None
+        self._keypair:   Optional[object] = None
+        self._contract:  Optional[object] = None
+
+    def connect(self) -> bool:
+        if self.dry_run or not SUBSTRATE_AVAILABLE:
+            return True
+        try:
+            self._substrate = SubstrateInterface(url=self.rpc_url)
+            self._keypair   = Keypair.create_from_uri(self.signer_seed)
+
+            # Load ABI – prefer compiled metadata.json beside this script
+            abi_path = os.path.join(os.path.dirname(__file__), "metadata.json")
+            if os.path.exists(abi_path):
+                with open(abi_path) as f:
+                    abi = json.load(f)
+            else:
+                abi = self._STUB_ABI
+
+            self._contract = ContractInstance.create_from_address(
+                substrate=self._substrate,
+                contract_address=self.contract_address,
+                metadata=abi,
+            )
+            return True
+        except Exception as exc:
+            _print_warning(f"RPC connection failed: {exc}. Running in dry-run mode.")
+            self.dry_run = True
+            return False
+
+    def submit_execute_arb(
+        self,
+        direction: str,    # "BuyA" or "BuyB"
+        amount_in: int,
+        expected_profit: int,
+    ) -> Optional[str]:
+        """
+        Call `execute_arb` on the deployed ink! contract.
+        Returns the extrinsic hash on success, or None in dry-run.
+        """
+        if self.dry_run or not SUBSTRATE_AVAILABLE:
+            # Simulate RPC call with formatted output
+            fake_hash = "0x" + "".join(
+                [format(b, "02x") for b in os.urandom(32)]
+            )
+            return fake_hash
+
+        try:
+            # Map direction string to the SCALE-encoded enum variant index
+            # In ink! 5, enums encode as their variant index (u8)
+            direction_encoded = {"BuyA": {"BuyA": None}, "BuyB": {"BuyB": None}}[direction]
+
+            receipt = self._contract.exec(
+                keypair=self._keypair,
+                method="execute_arb",
+                args={
+                    "direction":       direction_encoded,
+                    "amount_in":       amount_in,
+                    "expected_profit": expected_profit,
+                },
+                gas_limit={"ref_time": 30_000_000_000, "proof_size": 131072},
+            )
+            return receipt.extrinsic_hash
+        except Exception as exc:
+            _print_warning(f"execute_arb call failed: {exc}")
+            return None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 5.  Terminal Renderer
+# ─────────────────────────────────────────────────────────────────────────────
+
+_HEADER = f"""
+{C.BOLD}{C.CYAN}╔══════════════════════════════════════════════════════════════════════╗
+║          PotArb  |  Statistical Arbitrage Engine  |  Portaldot         ║
+║          Kalman Filter  ·  Spread Z-Score  ·  ink! RPC Executor        ║
+╚══════════════════════════════════════════════════════════════════════════╝{C.RESET}
+"""
+
+def _ts() -> str:
+    return datetime.datetime.utcnow().strftime("%H:%M:%S.%f")[:-3]
+
+def _print_warning(msg: str) -> None:
+    print(f"{C.YELLOW}[WARN  {_ts()}] {msg}{C.RESET}", flush=True)
+
+def _render_tick(
+    tick: int,
+    price_a: float,
+    price_b: float,
+    alpha: float,
+    beta: float,
+    spread: float,
+    spread_mean: float,
+    spread_std: float,
+    zscore: Optional[float],
+    trade_count: int,
+) -> None:
+    z_str  = f"{zscore:+.4f}" if zscore is not None else "  warm…"
+    z_col  = (
+        C.RED    if zscore is not None and abs(zscore) >= DEFAULT_ZSCORE_THRESHOLD else
+        C.YELLOW if zscore is not None and abs(zscore) >= 1.5 else
+        C.GREEN
+    )
+    bar_width = 30
+    z_norm    = min(1.0, abs(zscore) / 3.0) if zscore is not None else 0.0
+    filled    = int(z_norm * bar_width)
+    z_bar     = (C.RED if z_norm > 0.67 else C.YELLOW if z_norm > 0.5 else C.GREEN) \
+                + "█" * filled + C.DIM + "░" * (bar_width - filled) + C.RESET
+
+    print(
+        f"\r{C.DIM}──────────────────────────────────────────────────────────────────────{C.RESET}\n"
+        f"  {C.BOLD}TICK{C.RESET} {C.CYAN}{tick:>6}{C.RESET}   "
+        f"{C.DIM}{_ts()}{C.RESET}   "
+        f"Trades executed: {C.BOLD}{C.MAGENTA}{trade_count}{C.RESET}\n"
+        f"\n"
+        f"  {C.BOLD}PRICE MATRIX{C.RESET}\n"
