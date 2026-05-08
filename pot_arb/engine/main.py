@@ -418,3 +418,113 @@ def _render_tick(
         f"Trades executed: {C.BOLD}{C.MAGENTA}{trade_count}{C.RESET}\n"
         f"\n"
         f"  {C.BOLD}PRICE MATRIX{C.RESET}\n"
+        f"    TokenA  : {C.WHITE}{price_a:>12.6f}{C.RESET}\n"
+        f"    TokenB  : {C.WHITE}{price_b:>12.6f}{C.RESET}\n"
+        f"    Ratio   : {C.DIM}{price_a/price_b:>12.6f}{C.RESET}\n"
+        f"\n"
+        f"  {C.BOLD}KALMAN STATE{C.RESET}\n"
+        f"    alpha   : {C.CYAN}{alpha:>+12.6f}{C.RESET}\n"
+        f"    beta    : {C.CYAN}{beta:>+12.6f}{C.RESET}    (dynamic hedge ratio)\n"
+        f"    spread  : {C.WHITE}{spread:>+12.6f}{C.RESET}\n"
+        f"\n"
+        f"  {C.BOLD}SPREAD STATISTICS{C.RESET}\n"
+        f"    mu(s)   : {spread_mean:>+12.6f}\n"
+        f"    std(s)  : {spread_std:>12.6f}\n"
+        f"    Z-score : {z_col}{z_str:>12}{C.RESET}   {z_bar}\n",
+        end="",
+        flush=True,
+    )
+
+def _render_alert(
+    zscore: float,
+    direction: str,
+    price_a: float,
+    price_b: float,
+    spread: float,
+    tx_hash: Optional[str],
+) -> None:
+    arrow  = "A<-B" if direction == "BuyA" else "A->B"
+    status = (
+        f"{C.BG_GREEN} TX SUBMITTED {C.RESET}  hash: {C.GREEN}{tx_hash}{C.RESET}"
+        if tx_hash else
+        f"{C.BG_RED} DRY-RUN / SIM {C.RESET}"
+    )
+    print(
+        f"\n"
+        f"{C.BG_RED}{C.BOLD}{'':═<72}{C.RESET}\n"
+        f"{C.BG_RED}{C.BOLD}  [ALERT]  Arb Opportunity Detected!                                    {C.RESET}\n"
+        f"{C.BG_RED}{C.BOLD}  Z-Score : {zscore:+.4f}   Direction: {arrow}   Executing RPC Call...    {C.RESET}\n"
+        f"{C.BG_RED}{C.BOLD}{'':═<72}{C.RESET}\n"
+        f"  Price A : {price_a:.6f}    Price B : {price_b:.6f}\n"
+        f"  Spread  : {spread:+.6f}\n"
+        f"  {status}\n",
+        flush=True,
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 6.  Main Engine Loop
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="PotArb Off-Chain Kalman Statistical Arbitrage Engine"
+    )
+    p.add_argument(
+        "--rpc",
+        default=os.environ.get("PORTALDOT_RPC", DEFAULT_RPC),
+        help="WebSocket RPC endpoint  (default: ws://127.0.0.1:9944)",
+    )
+    p.add_argument(
+        "--contract",
+        default=os.environ.get("CONTRACT_ADDRESS", ""),
+        help="ink! contract AccountId (SS58).  Leave blank for dry-run.",
+    )
+    p.add_argument(
+        "--seed",
+        default=os.environ.get("SIGNER_SEED", "//Alice"),
+        help='Signer seed phrase or dev account e.g. "//Alice"',
+    )
+    p.add_argument(
+        "--threshold",
+        type=float,
+        default=DEFAULT_ZSCORE_THRESHOLD,
+        help=f"Z-score threshold to trigger arb  (default: {DEFAULT_ZSCORE_THRESHOLD})",
+    )
+    p.add_argument(
+        "--lookback",
+        type=int,
+        default=DEFAULT_LOOKBACK,
+        help=f"Rolling window for spread statistics  (default: {DEFAULT_LOOKBACK})",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Simulate RPC calls without submitting real transactions",
+    )
+    return p.parse_args()
+
+
+def main() -> None:
+    args    = _parse_args()
+    dry_run = args.dry_run or not args.contract
+
+    # ------ banner ----------------------------------------------------------
+    print(_HEADER)
+    print(f"  RPC endpoint : {C.CYAN}{args.rpc}{C.RESET}")
+    print(f"  Contract     : {C.CYAN}{args.contract or 'NOT SET – dry-run mode'}{C.RESET}")
+    print(f"  Signer seed  : {C.DIM}{args.seed}{C.RESET}")
+    print(f"  Z threshold  : {C.YELLOW}{args.threshold}{C.RESET}")
+    print(f"  Lookback     : {args.lookback} ticks")
+    print(f"  Mode         : {'DRY-RUN (simulation)' if dry_run else C.GREEN + 'LIVE' + C.RESET}")
+    print()
+
+    # ------ substrate connection -------------------------------------------
+    rpc = PortaldotRPC(
+        rpc_url=args.rpc,
+        contract_address=args.contract,
+        signer_seed=args.seed,
+        dry_run=dry_run,
+    )
+    if not dry_run:
