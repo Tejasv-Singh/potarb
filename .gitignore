@@ -31,3 +31,7 @@ Thumbs.db
 
 # Environment
 .env
+
+# Ink! contract artifacts (rebuild with cargo contract build)
+*.wasm
+*.contract
